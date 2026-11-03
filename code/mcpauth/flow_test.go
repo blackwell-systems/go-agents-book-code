@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/blackwell-systems/go-agents-book/code/mcpauth/authserver"
+	rs "github.com/blackwell-systems/go-agents-book/code/mcpauth/resource"
+	"github.com/blackwell-systems/go-agents-book/code/mcpauth/servers"
 	"github.com/blackwell-systems/go-agents-book/code/tracker"
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -141,8 +143,7 @@ func (w *testWorld) connect(t *testing.T, endpoint string,
 }
 
 func (w *testWorld) serve(t *testing.T, s *httptest.Server, resource string) {
-	h, err := NewServer(ServerConfig{Resource: resource, Issuer: w.issuer,
-		JWKSURL: w.as.JWKSURL(), Issues: w.issues})
+	h, err := trackerServer(resource, w.issuer, w.as.JWKSURL(), w.issues)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,10 +183,10 @@ func TestStepUp(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			srv, resource := unstarted(t)
 			w := newTestWorld(t, resource)
-			v := &Verifier{Issuer: w.issuer, Resource: resource, JWKSURL: w.as.JWKSURL()}
+			v := &rs.Verifier{Issuer: w.issuer, Resource: resource, JWKSURL: w.as.JWKSURL()}
 			meta := strings.Replace(resource, "/mcp", "/.well-known/oauth-protected-resource/mcp", 1)
 			mcpH := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
-				return newMCPServer(w.issues)
+				return servers.Tracker(w.issues)
 			}, nil)
 			require := func(scopes ...string) http.Handler {
 				return auth.RequireBearerToken(v.Verify, &auth.RequireBearerTokenOptions{
@@ -196,13 +197,13 @@ func TestStepUp(t *testing.T) {
 			if tc.challenge {
 				after = auth.RequireBearerToken(v.Verify, &auth.RequireBearerTokenOptions{
 					ResourceMetadataURL: meta, Scopes: []string{"issues:read"}})(
-					ToolScopes(map[string][]string{"issue_search": {"issues:read", "issues:write"}},
+					rs.ToolScopes(map[string][]string{"issue_search": {"issues:read", "issues:write"}},
 						meta)(mcpH))
 			}
 			var upgraded atomic.Bool
 			mux := http.NewServeMux()
 			mux.Handle("GET /.well-known/oauth-protected-resource/mcp",
-				auth.ProtectedResourceMetadataHandler(prmFor(resource, w.issuer)))
+				auth.ProtectedResourceMetadataHandler(rs.Metadata(resource, w.issuer, []string{"issues:read"})))
 			mux.Handle("/mcp", http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 				if upgraded.Load() {
 					after.ServeHTTP(rw, r)
@@ -261,7 +262,7 @@ func TestImpersonatedMetadata(t *testing.T) {
 	var mu sync.Mutex
 	mux := http.NewServeMux()
 	mux.Handle("GET /.well-known/oauth-protected-resource/mcp",
-		auth.ProtectedResourceMetadataHandler(prmFor(victim, w.issuer)))
+		auth.ProtectedResourceMetadataHandler(rs.Metadata(victim, w.issuer, []string{"issues:read"})))
 	mux.Handle("/mcp", auth.RequireBearerToken(func(context.Context, string,
 		*http.Request) (*auth.TokenInfo, error) {
 		return nil, auth.ErrInvalidToken

@@ -11,8 +11,6 @@ where the client receives the browser's redirect.
    GET  loopback /callback  with code, state, and iss=auth  -> 200
    POST auth     /token  -> 200
    POST mcp      /mcp  server/discover  -> 200
-   POST mcp      /mcp  initialize  -> 200
-   POST mcp      /mcp  notifications/initialized  -> 202
 
 2. Search, which issues:read allows
    POST mcp      /mcp  tools/call issue_search  -> 200
@@ -31,6 +29,3 @@ where the client receives the browser's redirect.
 
 4. Replay the token at another MCP server
    other: 401 invalid token: issued for another resource
-
-5. End the session
-   DELETE mcp      /mcp  -> 204

@@ -53,9 +53,23 @@ type Config struct {
 	// the server accepts pre-registered clients only.
 	MetadataClient *http.Client
 
+	// Exchangers lists the confidential clients, such as a gateway,
+	// allowed to exchange a token they received for one issued for a
+	// service behind them (RFC 8693).
+	Exchangers map[string]Exchanger
+
 	User     string        // the signed-in user who approves requests
 	TokenTTL time.Duration // 0 means five minutes
 	Now      func() time.Time
+}
+
+// An Exchanger is a confidential client allowed to use token
+// exchange: it authenticates with Secret, and may exchange a token
+// issued for From, its own resource, for a token issued for one of To.
+type Exchanger struct {
+	Secret string
+	From   string
+	To     []string
 }
 
 // Server is an authorization server; it is an http.Handler.
@@ -76,6 +90,7 @@ type grant struct {
 	client, redirect, challenge, resource string
 	scopes                                []string
 	user                                  string
+	actors                                []string // who acts for user, current first (RFC 8693)
 	expires                               time.Time
 }
 
@@ -133,15 +148,20 @@ func (s *Server) metadata(w http.ResponseWriter, _ *http.Request) {
 		scopes = append(scopes, ss...)
 	}
 	slices.Sort(scopes)
+	grants, auths := []string{"authorization_code"}, []string{"none"}
+	if len(s.cfg.Exchangers) > 0 {
+		grants = append(grants, tokenExchange)
+		auths = append(auths, "client_secret_basic", "client_secret_post")
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"issuer":                                         s.cfg.Issuer,
 		"authorization_endpoint":                         s.cfg.Issuer + "/authorize",
 		"token_endpoint":                                 s.cfg.Issuer + "/token",
 		"jwks_uri":                                       s.JWKSURL(),
 		"response_types_supported":                       []string{"code"},
-		"grant_types_supported":                          []string{"authorization_code"},
+		"grant_types_supported":                          grants,
 		"code_challenge_methods_supported":               []string{"S256"},
-		"token_endpoint_auth_methods_supported":          []string{"none"},
+		"token_endpoint_auth_methods_supported":          auths,
 		"scopes_supported":                               slices.Compact(scopes),
 		"client_id_metadata_document_supported":          s.cfg.MetadataClient != nil,
 		"authorization_response_iss_parameter_supported": true,
@@ -257,6 +277,10 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f := r.PostForm
+	if f.Get("grant_type") == tokenExchange {
+		s.exchange(w, r)
+		return
+	}
 	// A public client names itself in the form, or as the user in HTTP
 	// Basic authentication with an empty password (RFC 6749, 2.3.1);
 	// golang.org/x/oauth2 tries both.
@@ -281,6 +305,7 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 	case f.Get("resource") != g.resource:
 		tokenError(w, "invalid_target", "resource differs from the request")
 	default:
+		g.expires = time.Time{} // the code's expiry, not the token's
 		tok, err := s.sign(g)
 		if err != nil {
 			tokenError(w, "server_error", "could not sign the token")
@@ -318,15 +343,134 @@ func (s *Server) sign(g grant) (string, error) {
 		Audience: jwt.Audience{g.resource}, ID: rand.Text(),
 		IssuedAt: jwt.NewNumericDate(now), NotBefore: jwt.NewNumericDate(now),
 		Expiry: jwt.NewNumericDate(now.Add(s.cfg.TokenTTL))}
+	exp := now.Add(s.cfg.TokenTTL)
+	if !g.expires.IsZero() && g.expires.Before(exp) {
+		exp = g.expires // an exchanged token outlives nothing it came from
+	}
+	claims.Expiry = jwt.NewNumericDate(exp)
 	extra := struct {
 		ClientID string `json:"client_id"`
 		Scope    string `json:"scope"`
-	}{g.client, strings.Join(g.scopes, " ")}
+		Act      *actor `json:"act,omitempty"`
+	}{ClientID: g.client, Scope: strings.Join(g.scopes, " ")}
+	for _, a := range slices.Backward(g.actors) {
+		extra.Act = &actor{Sub: a, Act: extra.Act}
+	}
 	tok, err := jwt.Signed(signer).Claims(claims).Claims(extra).Serialize()
 	if err != nil {
 		return "", fmt.Errorf("authserver: sign: %w", err)
 	}
 	return tok, nil
+}
+
+// An actor is an act claim: the current actor, and the one before.
+type actor struct {
+	Sub string `json:"sub"`
+	Act *actor `json:"act,omitempty"`
+}
+
+const (
+	tokenExchange   = "urn:ietf:params:oauth:grant-type:token-exchange"
+	accessTokenType = "urn:ietf:params:oauth:token-type:access_token"
+)
+
+// exchange handles an RFC 8693 token exchange: a confidential client
+// sends a token issued for it and gets one issued for a service it
+// fronts, for the same user, with itself recorded as the actor and the
+// subject token's client as the actor before it. A real
+// authorization server would also check that the user consented to, or
+// policy grants, the scopes asked for.
+func (s *Server) exchange(w http.ResponseWriter, r *http.Request) {
+	f := r.PostForm
+	id, secret, ok := r.BasicAuth()
+	if ok {
+		id, _ = url.QueryUnescape(id)
+		secret, _ = url.QueryUnescape(secret)
+	} else {
+		id, secret = f.Get("client_id"), f.Get("client_secret")
+	}
+	ex, known := s.cfg.Exchangers[id]
+	if !known || secret == "" ||
+		subtle.ConstantTimeCompare([]byte(secret), []byte(ex.Secret)) != 1 {
+		w.Header().Set("WWW-Authenticate", `Basic realm="token"`)
+		writeJSON(w, http.StatusUnauthorized, map[string]string{
+			"error": "invalid_client", "error_description": "unknown client"})
+		return
+	}
+	resource := f.Get("resource")
+	scopes := strings.Fields(f.Get("scope"))
+	sub, err := s.subject(f.Get("subject_token"), ex.From)
+	switch {
+	case f.Get("subject_token_type") != accessTokenType:
+		tokenError(w, "invalid_request", "subject_token_type must be an access token")
+	case err != nil:
+		tokenError(w, "invalid_grant", err.Error())
+	case !slices.Contains(ex.To, resource) || s.cfg.Resources[resource] == nil:
+		tokenError(w, "invalid_target", "not a resource this client may reach")
+	case !allIn(scopes, s.cfg.Resources[resource]):
+		tokenError(w, "invalid_scope", "a scope this resource doesn't define")
+	default:
+		tok, err := s.sign(grant{client: id, resource: resource,
+			scopes: scopes, user: sub.user, expires: sub.expires,
+			actors: append([]string{id}, sub.actors...)})
+		if err != nil {
+			tokenError(w, "server_error", "could not sign the token")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"access_token": tok, "issued_token_type": accessTokenType,
+			"token_type": "Bearer",
+			"expires_in": int(sub.expires.Sub(s.cfg.Now()) / time.Second),
+			"scope":      strings.Join(scopes, " ")})
+	}
+}
+
+// A subjectToken is what exchange takes from the token it was sent.
+type subjectToken struct {
+	user    string
+	actors  []string // its client, then any actors it already names
+	expires time.Time
+}
+
+// subject checks a subject token: one this server signed, unexpired,
+// issued for audience.
+func (s *Server) subject(token, audience string) (subjectToken, error) {
+	var st subjectToken
+	tok, err := jwt.ParseSigned(token, []jose.SignatureAlgorithm{jose.ES256})
+	if err != nil || len(tok.Headers) != 1 {
+		return st, errors.New("subject token is malformed")
+	}
+	s.mu.Lock()
+	key, kid := s.key, s.kid
+	s.mu.Unlock()
+	var c jwt.Claims
+	var ext struct {
+		ClientID string `json:"client_id"`
+		Act      *actor `json:"act"`
+	}
+	if tok.Headers[0].KeyID != kid ||
+		tok.Claims(&key.PublicKey, &c, &ext) != nil {
+		return st, errors.New("subject token not signed by this server")
+	}
+	err = c.Validate(jwt.Expected{Issuer: s.cfg.Issuer,
+		AnyAudience: jwt.Audience{audience}, Time: s.cfg.Now()})
+	if err != nil || c.Expiry == nil || c.Subject == "" {
+		return st, errors.New("subject token not valid for this exchange")
+	}
+	st = subjectToken{user: c.Subject, expires: c.Expiry.Time(),
+		actors: []string{ext.ClientID}}
+	for a := ext.Act; a != nil; a = a.Act {
+		st.actors = append(st.actors, a.Sub)
+	}
+	return st, nil
+}
+
+// Mint issues an access token directly, skipping the authorization
+// code flow, for tests and demos that start where the flow ends: user
+// has authorized client to call resource with scopes.
+func (s *Server) Mint(user, client, resource string, scopes []string) (string, error) {
+	return s.sign(grant{client: client, resource: resource,
+		scopes: scopes, user: user})
 }
 
 // jwks publishes the current public signing key.

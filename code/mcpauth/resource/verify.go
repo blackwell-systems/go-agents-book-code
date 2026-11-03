@@ -1,4 +1,4 @@
-package main
+package resource
 
 import (
 	"context"
@@ -71,6 +71,7 @@ func (v *Verifier) Verify(ctx context.Context, token string,
 	var ext struct {
 		Scope    string `json:"scope"`
 		ClientID string `json:"client_id"`
+		Act      *actor `json:"act"`
 	}
 	if err := tok.Claims(key, &std, &ext); err != nil {
 		return nil, invalid("bad signature")
@@ -85,10 +86,28 @@ func (v *Verifier) Verify(ctx context.Context, token string,
 	}
 	return &auth.TokenInfo{Scopes: strings.Fields(ext.Scope),
 		Expiration: std.Expiry.Time(), UserID: std.Subject, // <7>
-		Extra: map[string]any{"client_id": ext.ClientID}}, nil
+		Extra: map[string]any{"client_id": ext.ClientID,
+			"actors": ext.Act.chain()}}, nil
 }
 
 // end::verify[]
+
+// An actor is a token's act claim (RFC 8693, section 4.1): who is
+// acting for the subject, and inside it, who acted before them.
+type actor struct {
+	Sub string `json:"sub"`
+	Act *actor `json:"act"`
+}
+
+// chain lists the actors, the current one first. A token the user's
+// own client holds has none.
+func (a *actor) chain() []string {
+	var c []string
+	for ; a != nil; a = a.Act {
+		c = append(c, a.Sub)
+	}
+	return c
+}
 
 // tag::key[]
 

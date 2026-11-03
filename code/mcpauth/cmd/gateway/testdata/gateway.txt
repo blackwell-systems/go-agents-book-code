@@ -1,0 +1,41 @@
+The operator approves tools:
+   refunds.order_lookup   refunds:read                 eec6b36777d5...
+   refunds.refund         refunds:read refunds:write   7c8469f372c1...
+   tracker.issue_search   issues:read                  5789ddc4d5a0...
+
+1. The support agent, for bob, lists its tools
+   refunds.order_lookup
+   tracker.issue_search
+
+2. It calls refunds.refund anyway, as an injected prompt might ask
+   refunds.refund: denied: no rule allows it
+
+3. The billing agent, for alice, refunds $12.00
+   gateway -> auth    POST /token  exchange for refunds, scope "refunds:read refunds:write"  -> 200
+   gateway -> refunds POST /mcp  server/discover  -> 200
+   gateway -> refunds POST /mcp  tools/list  -> 200
+   gateway -> refunds POST /mcp  tools/call refund  -> 200
+   refunds.refund: refunded $12.00 on A-1001 ($30.00 left) for alice@example.com, asked by gateway for billing-agent
+
+4. It sends its gateway token to refunds itself
+   refunds: 401 invalid token: issued for another resource
+
+5. The refunds service changes order_lookup's description
+   gateway -> auth    POST /token  exchange for refunds, scope "refunds:read"  -> 200
+   gateway -> refunds POST /mcp  server/discover  -> 200
+   gateway -> refunds POST /mcp  tools/list  -> 200
+   refunds.order_lookup: quarantined: definition changed since approval
+
+6. An operator revokes the billing agent
+   PUT /admin/revocations/agent/billing-agent  -> 204
+   refunds.refund: denied: revoked: refunding outside policy
+
+7. The audit log
+   1 bob@example.com   support-agent   call       refunds.refund       denied: no rule allows it
+   2 alice@example.com billing-agent   call       refunds.refund       ok (rule billing)
+   3 -                 gateway         quarantine refunds.order_lookup definition changed since approval
+   4 alice@example.com billing-agent   call       refunds.order_lookup failed: quarantined: definition changed since approval
+   5 ops@example.com   gateway-console revoke     agent:billing-agent  ok
+   6 alice@example.com billing-agent   call       refunds.refund       denied: revoked: refunding outside policy
+   verify: ok
+   with entry 1 changed from denied to ok: audit: entry 1 was changed

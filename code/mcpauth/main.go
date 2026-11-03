@@ -67,12 +67,7 @@ func run(ctx context.Context, out io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("connect: %w", err)
 	}
-	closed := false
-	defer func() {
-		if !closed {
-			session.Close()
-		}
-	}()
+	defer session.Close()
 
 	fmt.Fprintln(out, "\n2. Search, which issues:read allows")
 	if err := call(ctx, out, session, "issue_search",
@@ -88,11 +83,6 @@ func run(ctx context.Context, out io.Writer) error {
 	fmt.Fprintln(out, "\n4. Replay the token at another MCP server")
 	if err := replay(ctx, out, h, w.other); err != nil {
 		return err
-	}
-	fmt.Fprintln(out, "\n5. End the session")
-	closed = true
-	if err := session.Close(); err != nil {
-		return fmt.Errorf("close: %w", err)
 	}
 	return nil
 }
@@ -152,8 +142,7 @@ func newWorld(out io.Writer) (*world, error) {
 		ln       net.Listener
 		resource string
 	}{{mcpLn, w.resource}, {otherLn, w.other}} {
-		h, err := NewServer(ServerConfig{Resource: l.resource,
-			Issuer: w.issuer, JWKSURL: w.as.JWKSURL(), Issues: issues})
+		h, err := trackerServer(l.resource, w.issuer, w.as.JWKSURL(), issues)
 		if err != nil {
 			return nil, err
 		}

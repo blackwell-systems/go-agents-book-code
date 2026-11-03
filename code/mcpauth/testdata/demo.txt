@@ -1,0 +1,36 @@
+In the log: auth is the authorization server, mcp and other are
+two MCP servers, client is the client's website, and loopback is
+where the client receives the browser's redirect.
+
+1. Connect with no token
+   POST mcp      /mcp  server/discover  -> 401 scope="issues:read"
+   GET  mcp      /.well-known/oauth-protected-resource/mcp  -> 200
+   GET  auth     /.well-known/oauth-authorization-server  -> 200
+   GET  client   /client.json  (the authorization server checks the client)
+   GET  auth     /authorize  scope="issues:read" resource=mcp/mcp S256  -> 302
+   GET  loopback /callback  with code, state, and iss=auth  -> 200
+   POST auth     /token  -> 200
+   POST mcp      /mcp  server/discover  -> 200
+   POST mcp      /mcp  initialize  -> 200
+   POST mcp      /mcp  notifications/initialized  -> 202
+
+2. Search, which issues:read allows
+   POST mcp      /mcp  tools/call issue_search  -> 200
+   issue_search: #1 Panic in the reminder scheduler
+
+3. File an issue, which needs issues:write too
+   POST mcp      /mcp  tools/call issue_file  -> 403 insufficient_scope scope="issues:read issues:write"
+   GET  mcp      /.well-known/oauth-protected-resource/mcp  -> 200
+   GET  auth     /.well-known/oauth-authorization-server  -> 200
+   GET  client   /client.json  (the authorization server checks the client)
+   GET  auth     /authorize  scope="issues:read issues:write" resource=mcp/mcp S256  -> 302
+   GET  loopback /callback  with code, state, and iss=auth  -> 200
+   POST auth     /token  -> 200
+   POST mcp      /mcp  tools/call issue_file  -> 200
+   issue_file: filed #2 for reader@example.com
+
+4. Replay the token at another MCP server
+   other: 401 invalid token: issued for another resource
+
+5. End the session
+   DELETE mcp      /mcp  -> 204

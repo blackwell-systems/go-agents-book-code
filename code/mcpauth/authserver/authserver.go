@@ -2,15 +2,20 @@
 // tests and the demo: enough of one to show an MCP client and server
 // doing the whole flow offline. It issues short-lived JWT access tokens
 // (RFC 9068) signed with ES256, bound to the resource the client named
-// (RFC 8707), and only through the authorization code grant with PKCE.
-// It accepts pre-registered clients and clients identified by a Client
-// ID Metadata Document. The signed-in user approves every request it
-// is shown, so there is no login page; a real authorization server
-// authenticates the user and asks for consent at that step.
+// (RFC 8707), through the authorization code grant with PKCE. It
+// accepts pre-registered clients, public or confidential, and clients
+// identified by a Client ID Metadata Document. It is also an OpenID
+// Connect provider (ID tokens, discovery, userinfo), issues refresh
+// tokens that rotate on every use and revoke their whole family when
+// one is reused, revokes them on request (RFC 7009), and does token
+// exchange (RFC 8693) for a gateway. The signed-in user approves every
+// request it is shown, so there is no login or consent page; a real
+// authorization server authenticates the user and asks for consent at
+// that step.
 //
-// It is not for production: codes live in memory, there are no
-// refresh tokens, and the metadata documents it fetches are trusted
-// once their client_id and redirect URIs match.
+// It is not for production: everything lives in memory, and the
+// metadata documents it fetches are trusted once their client_id and
+// redirect URIs match.
 package authserver
 
 import (
@@ -53,6 +58,10 @@ type Config struct {
 	// the server accepts pre-registered clients only.
 	MetadataClient *http.Client
 
+	// Secrets holds the secrets of confidential clients, by client_id.
+	// A client with a secret must authenticate at the token endpoint.
+	Secrets map[string]string
+
 	// Exchangers lists the confidential clients, such as a gateway,
 	// allowed to exchange a token they received for one issued for a
 	// service behind them (RFC 8693).
@@ -61,6 +70,11 @@ type Config struct {
 	User     string        // the signed-in user who approves requests
 	TokenTTL time.Duration // 0 means five minutes
 	Now      func() time.Time
+
+	// SignedIn names the user signed in at this server for a request,
+	// standing in for its login page: a demo reads it from a cookie.
+	// Nil means User.
+	SignedIn func(*http.Request) string
 }
 
 // An Exchanger is a confidential client allowed to use token
@@ -82,6 +96,9 @@ type Server struct {
 	kid   string
 	codes map[string]grant
 	n     int // keys made so far, for key IDs
+
+	refresh map[string]*refreshToken // by token
+	revoked map[string]bool          // refresh token families revoked
 }
 
 // A grant is what an authorization code stands for until it is
@@ -92,12 +109,14 @@ type grant struct {
 	user                                  string
 	actors                                []string // who acts for user, current first (RFC 8693)
 	expires                               time.Time
+	nonce                                 string    // OpenID Connect: echoed in the ID token
+	authTime                              time.Time // when the user signed in
 }
 
 // New returns an authorization server for cfg.
 func New(cfg Config) (*Server, error) {
-	if cfg.Issuer == "" || len(cfg.Resources) == 0 {
-		return nil, errors.New("authserver: issuer and resources are required")
+	if cfg.Issuer == "" {
+		return nil, errors.New("authserver: an issuer is required")
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
@@ -105,7 +124,8 @@ func New(cfg Config) (*Server, error) {
 	if cfg.TokenTTL == 0 {
 		cfg.TokenTTL = 5 * time.Minute
 	}
-	s := &Server{cfg: cfg, codes: map[string]grant{}}
+	s := &Server{cfg: cfg, codes: map[string]grant{},
+		refresh: map[string]*refreshToken{}, revoked: map[string]bool{}}
 	if err := s.Rotate(); err != nil {
 		return nil, err
 	}
@@ -114,6 +134,9 @@ func New(cfg Config) (*Server, error) {
 	s.mux.HandleFunc("GET /authorize", s.authorize)
 	s.mux.HandleFunc("POST /token", s.token)
 	s.mux.HandleFunc("GET /jwks", s.jwks)
+	s.mux.HandleFunc("GET /.well-known/openid-configuration", s.metadata)
+	s.mux.HandleFunc("GET /userinfo", s.userinfo)
+	s.mux.HandleFunc("POST /revoke", s.revoke)
 	return s, nil
 }
 
@@ -148,12 +171,18 @@ func (s *Server) metadata(w http.ResponseWriter, _ *http.Request) {
 		scopes = append(scopes, ss...)
 	}
 	slices.Sort(scopes)
-	grants, auths := []string{"authorization_code"}, []string{"none"}
+	scopes = append(scopes, oidcScopes...)
+	slices.Sort(scopes)
+	grants := []string{"authorization_code", "refresh_token"}
+	auths := []string{"none", "client_secret_basic", "client_secret_post"}
 	if len(s.cfg.Exchangers) > 0 {
 		grants = append(grants, tokenExchange)
-		auths = append(auths, "client_secret_basic", "client_secret_post")
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
+		"userinfo_endpoint":                              s.cfg.Issuer + "/userinfo",
+		"revocation_endpoint":                            s.cfg.Issuer + "/revoke",
+		"id_token_signing_alg_values_supported":          []string{"ES256"},
+		"subject_types_supported":                        []string{"public"},
 		"issuer":                                         s.cfg.Issuer,
 		"authorization_endpoint":                         s.cfg.Issuer + "/authorize",
 		"token_endpoint":                                 s.cfg.Issuer + "/token",
@@ -186,6 +215,9 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 	resource := q.Get("resource")
 	known, ok := s.cfg.Resources[resource]
 	scopes := strings.Fields(q.Get("scope"))
+	if resource == "" && slices.Contains(scopes, "openid") {
+		ok = true // signing in: the access token is for userinfo
+	}
 	switch {
 	case q.Get("response_type") != "code":
 		fail("unsupported_response_type", "only code is supported")
@@ -194,15 +226,17 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 		fail("invalid_request", "PKCE with S256 is required")
 	case !ok:
 		fail("invalid_target", "unknown or missing resource") // RFC 8707
-	case !allIn(scopes, known):
+	case !allIn(apiScopes(scopes), known):
 		fail("invalid_scope", "a scope this resource doesn't define")
+	case s.signedIn(r) == "":
+		fail("login_required", "no one is signed in")
 	default:
 		code := rand.Text()
 		s.mu.Lock()
 		s.codes[code] = grant{client: client, redirect: redirect,
 			challenge: q.Get("code_challenge"), resource: resource,
-			scopes: scopes, user: s.cfg.User,
-			expires: s.cfg.Now().Add(time.Minute)}
+			scopes: scopes, user: s.signedIn(r), nonce: q.Get("nonce"),
+			authTime: s.cfg.Now(), expires: s.cfg.Now().Add(time.Minute)}
 		s.mu.Unlock()
 		redirectTo(w, r, redirect, url.Values{"code": {code},
 			"state": {q.Get("state")}}, s.cfg.Issuer)
@@ -277,16 +311,17 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f := r.PostForm
-	if f.Get("grant_type") == tokenExchange {
+	switch f.Get("grant_type") {
+	case tokenExchange:
 		s.exchange(w, r)
 		return
+	case "refresh_token":
+		s.refreshGrant(w, r)
+		return
 	}
-	// A public client names itself in the form, or as the user in HTTP
-	// Basic authentication with an empty password (RFC 6749, 2.3.1);
-	// golang.org/x/oauth2 tries both.
-	client := f.Get("client_id")
-	if u, _, ok := r.BasicAuth(); ok {
-		client, _ = url.QueryUnescape(u)
+	client, ok := s.authenticate(w, r)
+	if !ok {
+		return
 	}
 	s.mu.Lock()
 	g, ok := s.codes[f.Get("code")]
@@ -306,15 +341,7 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 		tokenError(w, "invalid_target", "resource differs from the request")
 	default:
 		g.expires = time.Time{} // the code's expiry, not the token's
-		tok, err := s.sign(g)
-		if err != nil {
-			tokenError(w, "server_error", "could not sign the token")
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"access_token": tok, "token_type": "Bearer",
-			"expires_in": int(s.cfg.TokenTTL / time.Second),
-			"scope":      strings.Join(g.scopes, " ")})
+		s.issue(w, g, "")
 	}
 }
 
@@ -339,8 +366,12 @@ func (s *Server) sign(g grant) (string, error) {
 		return "", fmt.Errorf("authserver: signer: %w", err)
 	}
 	now := s.cfg.Now()
+	aud := g.resource
+	if aud == "" {
+		aud = s.cfg.Issuer + "/userinfo" // a sign-in's access token
+	}
 	claims := jwt.Claims{Issuer: s.cfg.Issuer, Subject: g.user,
-		Audience: jwt.Audience{g.resource}, ID: rand.Text(),
+		Audience: jwt.Audience{aud}, ID: rand.Text(),
 		IssuedAt: jwt.NewNumericDate(now), NotBefore: jwt.NewNumericDate(now),
 		Expiry: jwt.NewNumericDate(now.Add(s.cfg.TokenTTL))}
 	exp := now.Add(s.cfg.TokenTTL)

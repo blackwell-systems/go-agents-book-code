@@ -1,0 +1,62 @@
+In the log: agent is the agent service, idp the identity provider
+users sign in with, cal-auth the calendar's authorization server,
+and calendar its API. Lines starting "agent ->" are requests the
+agent service makes; the rest are the browsers'.
+
+0. The agent service starts and reads the identity provider's metadata
+   agent ->     GET  idp      /.well-known/openid-configuration  -> 200
+
+1. Alice opens the agent service and signs in
+   alice        GET  agent    /  -> 302 to /login
+   alice        GET  agent    /login  -> 302 to idp/authorize
+   alice        GET  idp      /authorize  scope="email openid" S256, state, nonce  -> 302 to agent/callback
+   agent ->     POST idp      /token  authorization_code  -> 200
+   agent ->     GET  idp      /jwks  -> 200
+   alice        GET  agent    /callback  code, state, iss=idp  -> 200
+   alice        GET  agent    /  -> 200
+   page: signed in as alice@example.com
+
+2. She asks for her next meeting
+   alice        POST agent    /ask  -> 200
+   reply: I can't reach that account (calendar: not connected). Connect it, then ask again.
+
+3. She connects her calendar
+   alice        POST agent    /connect/calendar  -> 303 to cal-auth/authorize
+   alice        GET  cal-auth /authorize  scope="calendar:read offline_access" resource=calendar S256, state  -> 302 to agent/connect/calendar/callback
+   agent ->     POST cal-auth /token  authorization_code  -> 200
+   alice        GET  agent    /connect/calendar/callback  code, state, iss=cal-auth  -> 200
+   page: connected calendar
+
+4. She asks again
+   agent ->     GET  calendar /events  -> 200
+   alice        POST agent    /ask  -> 200
+   reply: Next: "Design review" at 2026-11-03T14:00:00Z.
+
+5. Ten minutes later, her token has expired; two questions at once
+   (these ran at the same time, so their lines are sorted)
+   agent ->     GET  calendar /events  -> 200  (x2)
+   agent ->     POST cal-auth /token  refresh_token  -> 200
+   alice        POST agent    /ask  -> 200  (x2)
+   reply: Next: "Design review" at 2026-11-03T14:00:00Z.  (x2)
+
+6. Bob signs in and asks
+   bob          GET  agent    /  -> 302 to /login
+   bob          GET  agent    /login  -> 302 to idp/authorize
+   bob          GET  idp      /authorize  scope="email openid" S256, state, nonce  -> 302 to agent/callback
+   agent ->     POST idp      /token  authorization_code  -> 200
+   bob          GET  agent    /callback  code, state, iss=idp  -> 200
+   bob          GET  agent    /  -> 200
+   page: signed in as bob@example.com
+   bob          POST agent    /ask  -> 200
+   reply: I can't reach that account (calendar: not connected). Connect it, then ask again.
+
+7. A copy of alice's first refresh token is stolen
+   thief        POST cal-auth /token  refresh_token  -> 401 invalid_client: client authentication failed
+   thief+secret POST cal-auth /token  refresh_token  -> 400 invalid_grant: refresh token already used: every token from this grant is revoked
+   agent ->     POST cal-auth /token  refresh_token  -> 400 invalid_grant: unknown or revoked refresh token
+   alice        POST agent    /ask  -> 200
+   reply: I can't reach that account (calendar: not connected: the connection was revoked). Connect it, then ask again.
+
+8. Alice signs out
+   alice        POST agent    /logout  -> 204
+   copy         GET  agent    /  -> 302 to /login

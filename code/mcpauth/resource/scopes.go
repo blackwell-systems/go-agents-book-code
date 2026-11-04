@@ -58,6 +58,14 @@ func ToolScopes(need map[string][]string,
 
 // calledTool reports the tool a JSON-RPC tools/call request names. It
 // reads the body, up to a limit, and puts it back for the next handler.
+//
+// A body it can't read as exactly one JSON-RPC object is an error, not
+// "no tool call": the SDK's decoder reads some bodies this one refuses,
+// and a check that waves those through can be walked around. A batch
+// (a JSON array, which the SDK accepts below protocol 2025-06-18) and
+// a body with a key twice ("name":"issue_search","name":"issue_file",
+// where the SDK keeps the last) both got a tool call past the check
+// before this rule.
 func calledTool(w http.ResponseWriter, r *http.Request) (string, bool, error) {
 	if r.Method != http.MethodPost {
 		return "", false, nil
@@ -73,10 +81,12 @@ func calledTool(w http.ResponseWriter, r *http.Request) (string, bool, error) {
 			Name string `json:"name"`
 		} `json:"params"`
 	}
-	// A body that isn't one JSON-RPC object is left for the server to
-	// answer.
-	parsed := json.Unmarshal(b, &msg) == nil
-	return msg.Params.Name, parsed && msg.Method == "tools/call", nil
+	// encoding/json/v2 refuses duplicate keys and anything but one
+	// value; the struct refuses a body that isn't an object.
+	if err := json.Unmarshal(b, &msg); err != nil {
+		return "", false, fmt.Errorf("not one JSON-RPC message: %w", err)
+	}
+	return msg.Params.Name, msg.Method == "tools/call", nil
 }
 
 // end::called-tool[]

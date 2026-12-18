@@ -14,6 +14,8 @@ This is the code from the book [*Building AI Agents in Go*](https://golang-agent
 Each chapter's code is a full snapshot in `code/chNN/`, so you can run any chapter without the ones before it.
 The book's listings are excerpts from these files, and every excerpt comes from code that these tests exercise.
 
+<br clear="right">
+
 ## What you need
 
 * Go 1.27 or later (`go version`).

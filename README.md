@@ -1,5 +1,7 @@
 # Building AI Agents in Go: companion code
 
+<a href="https://golang-agents.com"><img src="assets/cover.jpg" align="right" width="240" alt="Building AI Agents in Go: From the Agent Loop to Production, by Dayna Blackwell"></a>
+
 This is the code from the book [*Building AI Agents in Go*](https://golang-agents.com) by Dayna Blackwell.
 Each chapter's code is a full snapshot in `code/chNN/`, so you can run any chapter without the ones before it.
 The book's listings are excerpts from these files, and every excerpt comes from code that these tests exercise.

@@ -12,6 +12,8 @@ This is the code from the book [*Building AI Agents in Go*](https://golang-agent
 [![Amazon](https://img.shields.io/badge/Amazon-232f3e?style=for-the-badge&logo=amazon&logoColor=FF9900)](https://www.amazon.com/Building-AI-Agents-Go-Production/dp/1809310865)
 [![Barnes & Noble](https://img.shields.io/badge/Barnes%20%26%20Noble-2c5d3f?style=for-the-badge)](https://www.barnesandnoble.com/w/building-ai-agents-in-go-dayna-blackwell/1152079131?ean=9781809310859)
 [![Bookshop.org](https://img.shields.io/badge/Bookshop.org-3b3b3b?style=for-the-badge)](https://bookshop.org/p/books/building-ai-agents-in-go-from-the-agent-loop-to-production/675c603297e441f8?ean=9781809310866)
+[![Books-A-Million](https://img.shields.io/badge/Books--A--Million-b3262c?style=for-the-badge)](https://www.booksamillion.com/p/Building-AI-Agents-Go/Dayna-Blackwell/9781809310866)
+[![Waterstones](https://img.shields.io/badge/Waterstones-1a1a1a?style=for-the-badge)](https://www.waterstones.com/book/building-ai-agents-in-go/dayna-blackwell/9781809310866)
 [![Free sample (27 pages)](https://img.shields.io/badge/Free%20sample%20(27%20pages)-22c55e?style=for-the-badge)](https://golang-agents.com/sample/building-ai-agents-in-go-sample-light.pdf)
 
 Each chapter's code is a full snapshot in `code/chNN/`, so you can run any chapter without the ones before it.
